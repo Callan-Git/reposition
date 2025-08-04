@@ -1,0 +1,668 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from data_processing.quat2matrix_with_grad import rotation_parameter_to_matrix
+import numpy as np
+from typing import Tuple, List, Dict
+import math
+
+
+class LightCNNEncoder3D(nn.Module):
+    """轻量级CNN编码器 - 提取多尺度特征"""
+
+    def __init__(self, in_channels=1):
+        super().__init__()
+
+        # 逐步下采样的编码器
+        self.enc1 = self._make_layer(in_channels, 32)  # 1->32
+        self.enc2 = self._make_layer(32, 64)  # 32->64
+        self.enc3 = self._make_layer(64, 128)  # 64->128
+        self.enc4 = self._make_layer(128, 256)  # 128->256 (最小特征图)
+
+        self.pool = nn.MaxPool3d(2, 2)
+
+    def _make_layer(self, in_ch, out_ch):
+        return nn.Sequential(
+            nn.Conv3d(in_ch, out_ch, 3, padding=1),
+            nn.GroupNorm(num_groups=8, num_channels=out_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(out_ch, out_ch, 3, padding=1),
+            nn.GroupNorm(num_groups=8, num_channels=out_ch),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        # x: (B, 1, 288, 288, 288)
+        e1 = self.enc1(x)  # (B, 32, 288, 288, 288)
+        e2 = self.enc2(self.pool(e1))  # (B, 64, 144, 144, 144)
+        e3 = self.enc3(self.pool(e2))  # (B, 128, 72, 72, 72)
+        e4 = self.enc4(self.pool(e3))  # (B, 256, 36, 36, 36)
+
+        return [e1, e2, e3, e4]
+
+
+class OptimalFeatureMapToPatches(nn.Module):
+    """优化的特征图到patches转换"""
+
+    def __init__(self, feature_size=36, patch_size=3, in_channels=256, embed_dim=384):
+        super().__init__()
+        self.feature_size = feature_size  # 36
+        self.patch_size = patch_size  # 3
+        self.n_patches = (feature_size // patch_size) ** 3  # 12^3 = 1728
+
+        # 使用3D卷积进行patch embedding
+        self.proj = nn.Conv3d(in_channels, embed_dim,
+                              kernel_size=patch_size, stride=patch_size)
+
+        # 添加层归一化
+        self.norm = nn.LayerNorm(embed_dim)
+
+    def forward(self, x):
+        # x: (B, 256, 36, 36, 36)
+        B, C, D, H, W = x.shape
+
+        # 确保尺寸可以被patch_size整除
+        assert D % self.patch_size == 0 and H % self.patch_size == 0 and W % self.patch_size == 0
+
+        x = self.proj(x)  # (B, embed_dim, 12, 12, 12)
+        x = x.flatten(2).transpose(1, 2)  # (B, 1728, embed_dim)
+        x = self.norm(x)
+
+        return x
+
+
+class EfficientSelfAttention3D(nn.Module):
+    """针对1728个patches优化的注意力机制"""
+
+    def __init__(self, embed_dim=384, num_heads=6, dropout=0.1):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        self.scale = self.head_dim ** -0.5
+
+        # 使用更高效的实现
+        self.qkv = nn.Linear(embed_dim, embed_dim * 3, bias=False)
+        self.proj = nn.Linear(embed_dim, embed_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        B, N, C = x.shape  # N = 1728
+
+        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+
+        attn = (q @ k.transpose(-2, -1)) * self.scale
+        attn = attn.softmax(dim=-1)
+        attn = self.dropout(attn)
+
+        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        x = self.proj(x)
+        return x
+
+
+class LightTransformerBlock3D(nn.Module):
+    """轻量级Transformer Block"""
+
+    def __init__(self, embed_dim=384, num_heads=6, mlp_ratio=2.0, dropout=0.1):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.attn = EfficientSelfAttention3D(embed_dim, num_heads, dropout)
+        self.norm2 = nn.LayerNorm(embed_dim)
+
+        mlp_hidden_dim = int(embed_dim * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(embed_dim, mlp_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden_dim, embed_dim),
+            nn.Dropout(dropout)
+        )
+
+    def forward(self, x):
+        x = x + self.attn(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class LightTransformerEncoder3D(nn.Module):
+    """轻量级Transformer Encoder"""
+
+    def __init__(self, embed_dim=384, depth=6, num_heads=6, mlp_ratio=2.0):
+        super().__init__()
+        self.blocks = nn.ModuleList([
+            LightTransformerBlock3D(embed_dim, num_heads, mlp_ratio)
+            for _ in range(depth)
+        ])
+        self.norm = nn.LayerNorm(embed_dim)
+
+    def forward(self, x):
+        for block in self.blocks:
+            x = block(x)
+        return self.norm(x)
+
+
+class OptimalPatchesToFeatureMap(nn.Module):
+    """优化的patches到特征图转换"""
+
+    def __init__(self, embed_dim=384, feature_size=36, patch_size=3, out_channels=256):
+        super().__init__()
+        self.feature_size = feature_size
+        self.patch_size = patch_size
+        self.patches_per_dim = feature_size // patch_size  # 12
+        self.out_channels = out_channels
+
+        # 线性投影
+        self.proj = nn.Sequential(
+            nn.Linear(embed_dim, out_channels * (patch_size ** 3)),
+            nn.LayerNorm(out_channels * (patch_size ** 3))
+        )
+
+    def forward(self, x):
+        # x: (B, 1728, embed_dim)
+        B, N, C = x.shape
+
+        # 投影
+        x = self.proj(x)  # (B, 1728, 256 * 27)
+
+        # 重塑为3D
+        x = x.reshape(B, self.patches_per_dim, self.patches_per_dim, self.patches_per_dim,
+                      self.out_channels, self.patch_size, self.patch_size, self.patch_size)
+
+        # 重新排列
+        x = x.permute(0, 4, 1, 5, 2, 6, 3, 7)
+        x = x.reshape(B, self.out_channels, self.feature_size, self.feature_size, self.feature_size)
+
+        return x
+
+
+class LightCNNDecoder3D(nn.Module):
+    """轻量级CNN解码器"""
+
+    def __init__(self, out_channels=1):
+        super().__init__()
+
+        # 解码器层 - 逐步上采样
+        self.upconv4 = nn.ConvTranspose3d(256, 128, 2, stride=2)  # 36->72
+        self.dec4 = self._make_layer(256, 128)  # 128 + 128(skip) = 256
+
+        self.upconv3 = nn.ConvTranspose3d(128, 64, 2, stride=2)  # 72->144
+        self.dec3 = self._make_layer(128, 64)  # 64 + 64(skip) = 128
+
+        self.upconv2 = nn.ConvTranspose3d(64, 32, 2, stride=2)  # 144->288
+        self.dec2 = self._make_layer(64, 32)  # 32 + 32(skip) = 64
+
+        self.final_conv = nn.Conv3d(32, out_channels, 1)
+
+    def _make_layer(self, in_ch, out_ch):
+        return nn.Sequential(
+            nn.Conv3d(in_ch, out_ch, 3, padding=1),
+            nn.GroupNorm(num_groups=8, num_channels=out_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv3d(out_ch, out_ch, 3, padding=1),
+            nn.GroupNorm(num_groups=8, num_channels=out_ch),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, transformer_output, encoder_features):
+        # transformer_output: (B, 256, 36, 36, 36) - 来自Transformer
+        # encoder_features: [e1, e2, e3, e4] - 来自CNN编码器的skip connections
+
+        x = transformer_output  # (B, 256, 36, 36, 36)
+        cnn_features = []
+
+        # 上采样并融合skip connections
+        x = self.upconv4(x)  # (B, 128, 72, 72, 72)
+        x = torch.cat([x, encoder_features[2]], dim=1)  # 与e3融合
+        cnn_features.append(x)
+        x = self.dec4(x)
+
+        x = self.upconv3(x)  # (B, 64, 144, 144, 144)
+        x = torch.cat([x, encoder_features[1]], dim=1)  # 与e2融合
+        cnn_features.append(x)
+        x = self.dec3(x)
+
+        x = self.upconv2(x)  # (B, 32, 288, 288, 288)
+        x = torch.cat([x, encoder_features[0]], dim=1)  # 与e1融合
+        cnn_features.append(x)
+        x = self.dec2(x)
+
+        output_logits = self.final_conv(x).squeeze(dim=1)
+        return output_logits, cnn_features
+
+
+class LightRigidTransformRegressor(nn.Module):
+    """轻量级刚性变换回归器"""
+
+    def __init__(self, transformer_dim=384, cnn_dim=448, hidden_dim=512):
+        super().__init__()
+
+        self.global_pool_transformer = nn.AdaptiveAvgPool1d(1)
+        self.global_pool_cnn = nn.AdaptiveAvgPool3d(1)
+
+        # 特征融合后 -> transformer_dim + cnn_dim
+        self.shared_features = nn.Sequential(
+            nn.Linear(transformer_dim + cnn_dim, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim // 2, hidden_dim // 4),
+            nn.ReLU(inplace=True)
+        )
+
+        self.left_head = nn.Linear(hidden_dim // 4, 7)
+
+        self.right_head = nn.Linear(hidden_dim // 4, 7)
+
+    def forward(self, transformer_features, cnn_features):
+        # transformer_features: (B, 1728, 384)
+        # cnn_features: (B, 64, 288, 288, 288)
+        B = transformer_features.size(0)
+        # 全局池化
+        global_feat_trans = self.global_pool_transformer(transformer_features.transpose(1, 2)).squeeze(-1)  # (B, 384)
+        global_feat_cnn0 = self.global_pool_cnn(cnn_features[0]).view(B, -1)  # (B, 256)
+        global_feat_cnn1 = self.global_pool_cnn(cnn_features[1]).view(B, -1)  # (B, 128)
+        global_feat_cnn2 = self.global_pool_cnn(cnn_features[2]).view(B, -1)  # (B, 64)
+
+        # 拼接两个全局特征
+        global_features = torch.cat([global_feat_trans, global_feat_cnn0, global_feat_cnn1, global_feat_cnn2], dim=1)  # (B, 448)
+
+        # 共享特征提取
+        shared_feat = self.shared_features(global_features)  # (B, 128)
+
+        # 预测变换参数
+        left_params = self.left_head(shared_feat)  # (B, 7)
+        right_params = self.right_head(shared_feat)  # (B, 7)
+        combined_params = torch.cat([left_params, right_params], dim=1)  # shape: [B, 14]
+
+        # 分离旋转中心和四元数
+        left_center = left_params[:, :3]
+        left_quat = F.normalize(left_params[:, 3:], p=2, dim=1)
+        right_center = right_params[:, :3]
+        right_quat = F.normalize(right_params[:, 3:], p=2, dim=1)
+
+        return {
+            'left_center': left_center,
+            'left_quaternion': left_quat,
+            'right_center': right_center,
+            'right_quaternion': right_quat,
+            'trans': combined_params
+        }
+
+
+class LightMandibleCorrection3DTransUNet(nn.Module):
+    """正确的轻量级3D TransUNet架构"""
+
+    def __init__(self,
+                 patch_size=3,  # 在36x36x36特征图上使用3x3x3 patches
+                 embed_dim=384,  # 适中的embedding维度
+                 depth=6,  # 适中的层数
+                 num_heads=6):  # 6个注意力头
+        super().__init__()
+
+        # CNN编码器
+        self.cnn_encoder = LightCNNEncoder3D(in_channels=1)
+
+        # 特征图到patches
+        self.to_patches = OptimalFeatureMapToPatches(
+            feature_size=36,
+            patch_size=patch_size,
+            in_channels=256,
+            embed_dim=embed_dim
+        )
+
+        # 位置编码
+        num_patches = (36 // patch_size) ** 3  # 12^3 = 1728
+        self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim))
+
+        # Transformer编码器
+        self.transformer = LightTransformerEncoder3D(
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads
+        )
+
+        # patches到特征图
+        self.to_feature_map = OptimalPatchesToFeatureMap(
+            embed_dim=embed_dim,
+            feature_size=36,
+            patch_size=patch_size,
+            out_channels=256
+        )
+        # CNN解码器
+        self.cnn_decoder = LightCNNDecoder3D(out_channels=1)
+
+        # 变换回归器
+        self.transform_regressor = LightRigidTransformRegressor(embed_dim)
+
+        # 初始化权重
+        self._init_weights()
+
+    def _init_weights(self):
+        """初始化模型权重"""
+        # 初始化位置编码
+        torch.nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+        # 初始化其他层
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                torch.nn.init.trunc_normal_(m.weight, std=0.02)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.Conv3d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+            elif isinstance(m, nn.ConvTranspose3d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+            elif isinstance(m, nn.BatchNorm3d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        """
+        Args:
+            x: Input voxel (B, 1, 288, 288, 288)
+
+        Returns:
+            dict: {
+                'corrected_mandible': 矫正后的下颌骨 (B, 1, 288, 288, 288),
+                'left_center': 左侧旋转中心 (B, 3),
+                'left_quaternion': 左侧四元数 (B, 4),
+                'right_center': 右侧旋转中心 (B, 3),
+                'right_quaternion': 右侧四元数 (B, 4)
+            }
+        """
+        # Step 1: CNN编码器提取多尺度特征
+        encoder_features = self.cnn_encoder(x)
+        # encoder_features[0]: (B, 32, 288, 288, 288)
+        # encoder_features[1]: (B, 64, 144, 144, 144)
+        # encoder_features[2]: (B, 128, 72, 72, 72)
+        # encoder_features[3]: (B, 256, 36, 36, 36) <- 最小分辨率特征图
+
+        # Step 2: 将最小分辨率特征图转换为patches
+        patches = self.to_patches(encoder_features[3])  # (B, 1728, 384)
+        patches = patches + self.pos_embed  # 添加位置编码
+
+        # Step 3: Transformer处理patches
+        transformer_output = self.transformer(patches)  # (B, 1728, 384)
+
+        # Step 4: 将Transformer输出转换回特征图
+        enhanced_features = self.to_feature_map(transformer_output)  # (B, 256, 36, 36, 36)
+
+        # Step 5: CNN解码器生成voxel输出
+        corrected_mandible_logits, cnn_features = self.cnn_decoder(enhanced_features, encoder_features)
+
+        # Step 6: 预测刚性变换参数
+        transform_params = self.transform_regressor(transformer_output, cnn_features)
+
+        return {
+            'corrected_mandible': corrected_mandible_logits,
+            **transform_params
+        }
+
+
+# 损失函数
+class MandibleCorrectionLoss(nn.Module):
+    """组合损失函数"""
+
+    def __init__(self,
+                 bce_weight=1.0,  # bce损失权重
+                 center_weight=1.0,  # 旋转中心损失权重
+                 quat_weight=10.0,  # 四元数损失权重
+                 dice_weight=1.0,  # Dice损失权重
+                 cd_weight=1.0):  # cd损失权重
+        super().__init__()
+        self.bce_weight = bce_weight
+        self.center_weight = center_weight
+        self.quat_weight = quat_weight
+        self.dice_weight = dice_weight
+        self.cd_weight = cd_weight
+
+        self.bce_loss = nn.BCEWithLogitsLoss()
+        self.mse_loss = nn.MSELoss()
+
+    def dice_loss(self, pred, target, smooth=1e-6):
+        """
+        Dice Loss (用于训练阶段，pred 应为 raw logits，target 为二值标签 0/1)
+        """
+        pred = torch.sigmoid(pred)  # 转为概率 [0, 1]
+
+        pred_flat = pred.view(-1)
+        target_flat = target.view(-1).float()
+
+        intersection = (pred_flat * target_flat).sum()
+        dice = (2. * intersection + smooth) / (pred_flat.sum() + target_flat.sum() + smooth)
+
+        return 1 - dice
+
+    def quaternion_loss(self, pred_quat, target_quat):
+        """四元数损失 - 考虑四元数的对称性"""
+        # 四元数可以表示为q或-q（表示同一个旋转）
+        loss1 = self.mse_loss(pred_quat, target_quat)
+        loss2 = self.mse_loss(pred_quat, -target_quat)
+        return torch.min(loss1, loss2)
+
+    def get_points_from_repositioned_mandible(self, trans, rotated_points, rotated_points_label):
+        predict_points = []
+        for i in range(trans.shape[0]):
+            left_rotated_matrix = torch.linalg.inv(rotation_parameter_to_matrix(trans[i][0:7]))
+            right_rotated_matrix = torch.linalg.inv(rotation_parameter_to_matrix(trans[i][7:14]))
+
+            if rotated_points_label[i, 0] == 0:
+                predict_points.append(rotated_points[i][:, :3])
+            else:
+                left_rotated_points = rotated_points[i, rotated_points_label[i] == 1]
+                right_rotated_points = rotated_points[i, rotated_points_label[i] == 2]
+
+                if left_rotated_points.shape[0] != 0:
+                    predict_left_points = (left_rotated_points @ left_rotated_matrix.T)[:, :3]
+                else:
+                    predict_left_points = left_rotated_points[:, :3]
+
+                if right_rotated_points.shape[0] != 0:
+                    predict_right_points = (right_rotated_points @ right_rotated_matrix.T)[:, :3]
+                else:
+                    predict_right_points = right_rotated_points[:, :3]
+
+                # print(predict_left_points.shape, predict_right_points.shape)
+                predict_points.append(torch.cat([predict_left_points, predict_right_points], dim=0))
+
+        predict_points = torch.stack(predict_points, dim=0)
+        return predict_points
+
+    def chamfer_distance(self, predict_points, gt_points) -> torch.Tensor:
+        """
+        Fast Chamfer Distance using torch.cdist.
+
+        Args:
+            predict_points: Tensor of shape [B, N, 3]
+            gt_points: Tensor of shape [B, M, 3]
+
+        Returns:
+            Chamfer distance: scalar tensor
+        """
+        # [B, N, M]
+        dist = torch.cdist(predict_points, gt_points, p=2)  # Euclidean distance
+
+        # [B, N] and [B, M]
+        min_dist1 = torch.min(dist, dim=2)[0]
+        min_dist2 = torch.min(dist, dim=1)[0]
+
+        # Mean over batch
+        chamfer = (min_dist1.mean(dim=1) + min_dist2.mean(dim=1)).mean()
+
+        return chamfer
+
+    def forward(self, predictions, targets):
+        """
+        Args:
+            predictions: 模型预测结果
+            targets: 真实标签
+        """
+        total_loss = 0
+        loss_dict = {}
+
+        # 分割损失
+        pred_seg = predictions['corrected_mandible']
+        target_seg = targets['target_mandible']
+
+        # bce损失
+        bce_loss = self.bce_loss(pred_seg, target_seg.float())
+        total_loss += self.bce_weight * bce_loss
+        loss_dict['bce_loss'] = bce_loss
+
+        # dice损失
+        dice_loss = self.dice_loss(pred_seg, target_seg)
+        total_loss += self.dice_weight * dice_loss
+        loss_dict['dice_loss'] = dice_loss
+
+        # 旋转中心损失
+        left_center_loss = self.mse_loss(predictions['left_center'], targets['left_center'])
+        right_center_loss = self.mse_loss(predictions['right_center'], targets['right_center'])
+        center_loss = (left_center_loss + right_center_loss) / 2
+
+        total_loss += self.center_weight * center_loss
+        loss_dict['center_loss'] = center_loss
+
+        # 四元数损失
+        left_quat_loss = self.quaternion_loss(predictions['left_quaternion'], targets['left_quaternion'])
+        right_quat_loss = self.quaternion_loss(predictions['right_quaternion'], targets['right_quaternion'])
+        quat_loss = (left_quat_loss + right_quat_loss) / 2
+
+        total_loss += self.quat_weight * quat_loss
+        loss_dict['quat_loss'] = quat_loss
+
+        # chamfer distance
+        predict_points = self.get_points_from_repositioned_mandible(predictions['trans'], targets['rotated_points'], targets['rotated_points_label'])
+        cd_loss = self.chamfer_distance(predict_points, targets['gt_points'])
+        total_loss += self.cd_weight * cd_loss
+        loss_dict['cd_loss'] = cd_loss
+
+        loss_dict['total_loss'] = total_loss
+        return loss_dict
+
+
+# 训练代码示例
+def train_model():
+    """训练代码示例"""
+    # 初始化模型
+    model = LightMandibleCorrection3DTransUNet(
+        patch_size=3,
+        embed_dim=768,
+        depth=6,
+        num_heads=6
+    )
+
+    # 损失函数和优化器
+    criterion = MandibleCorrectionLoss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.01)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=100)
+
+    # 模型参数统计
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    print(f"Total parameters: {total_params:,}")
+    print(f"Trainable parameters: {trainable_params:,}")
+
+    # 显存使用测试
+    model.train()
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model.to(device)
+
+    # 创建测试输入
+    test_input = torch.randn(2, 1, 288, 288, 288).to(device)
+
+    try:
+        with torch.no_grad():
+            output = model(test_input)
+            print("Model forward pass successful!")
+            print(f"Output shape: {output['corrected_mandible'].shape}")
+            print(f"Left center shape: {output['left_center'].shape}")
+            print(f"Left quaternion shape: {output['left_quaternion'].shape}")
+            print(f"Right center shape: {output['right_center'].shape}")
+            print(f"Right quaternion shape: {output['right_quaternion'].shape}")
+    except Exception as e:
+        print(f"Error during forward pass: {e}")
+
+    return model, criterion, optimizer, scheduler
+
+
+# 推理代码示例
+def inference(model, input_voxel):
+    """推理代码"""
+    model.eval()
+    device = next(model.parameters()).device
+
+    with torch.no_grad():
+        if input_voxel.dim() == 4:  # 添加batch维度
+            input_voxel = input_voxel.unsqueeze(0)
+
+        input_voxel = input_voxel.to(device)
+
+        # 前向传播
+        outputs = model(input_voxel)
+
+        # 提取结果
+        corrected_mandible = outputs['corrected_mandible'].cpu().numpy()
+        left_center = outputs['left_center'].cpu().numpy()
+        left_quat = outputs['left_quaternion'].cpu().numpy()
+        right_center = outputs['right_center'].cpu().numpy()
+        right_quat = outputs['right_quaternion'].cpu().numpy()
+
+        return {
+            'corrected_mandible': corrected_mandible,
+            'left_transform': {
+                'center': left_center,
+                'quaternion': left_quat
+            },
+            'right_transform': {
+                'center': right_center,
+                'quaternion': right_quat
+            }
+        }
+
+# 使用示例
+if __name__ == "__main__":
+    # 训练模型
+    model, criterion, optimizer, scheduler = train_model()
+
+    # 创建示例数据进行测试
+    input_voxel = torch.randn(1, 1, 288, 288, 288) # batch_size=1
+
+    # 模拟目标数据
+    targets = {
+        'target_mandible': torch.ones(1, 288, 288, 288),
+        'left_center': torch.randn(1, 3),
+        'left_quaternion': F.normalize(torch.randn(1, 4), p=2, dim=1),
+        'right_center': torch.randn(1, 3),
+        'right_quaternion': F.normalize(torch.randn(1, 4), p=2, dim=1),
+        'rotated_points': torch.rand(1, 30000, 4),
+        'rotated_points_label': torch.ones(1, 30000),
+        'gt_points': torch.rand(1, 30000, 3)
+    }
+
+    # 迁移到模型所在设备
+    device = next(model.parameters()).device
+    input_voxel = input_voxel.to(device)
+    targets = {k: v.to(device) for k, v in targets.items()}
+
+    try:
+        # 前向传播
+        predictions = model(input_voxel)
+
+        # 计算损失
+        loss_dict = criterion(predictions, targets)
+
+        print(f"Total loss: {loss_dict['total_loss'].item():.4f}")
+        for key, value in loss_dict.items():
+            if key != 'total_loss':
+                print(f"{key}: {value.item():.4f}")
+
+        print("\n模型运行成功！")
+
+    except Exception as e:
+        print(f"运行错误: {e}")
